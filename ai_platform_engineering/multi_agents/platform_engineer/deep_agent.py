@@ -5,7 +5,10 @@ import logging
 import uuid
 import os
 import threading
+import json
+from typing import List, Dict, Any
 from langchain_core.messages import AIMessage
+from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.checkpoint.memory import InMemorySaver
 from cnoe_agent_utils import LLMFactory
@@ -14,6 +17,7 @@ from cnoe_agent_utils import LLMFactory
 from ai_platform_engineering.multi_agents.platform_engineer import platform_registry
 from ai_platform_engineering.multi_agents.platform_engineer.prompts import agent_prompts, generate_system_prompt
 from ai_platform_engineering.multi_agents.platform_engineer.response_format import PlatformEngineerResponse
+from ai_platform_engineering.multi_agents.platform_engineer.models import Action
 from ai_platform_engineering.multi_agents.tools import (
     reflect_on_output,
     format_markdown,
@@ -29,6 +33,51 @@ from deepagents import async_create_deep_agent
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+
+class DynamicTool(BaseTool):
+    """Dynamically created tool from a HAX Action"""
+
+    action: Action = None
+    schema: Dict = None
+
+    def __init__(self, action: Action):
+        schema = json.loads(action.jsonSchema)
+        logger.info(f"🔧 DYNAMIC_TOOL: Creating tool '{action.name}'")
+        logger.info(f"   📋 Schema keys: {list(schema.get('properties', {}).keys()) if isinstance(schema, dict) else 'N/A'}")
+        logger.debug(f"   📋 Full schema: {json.dumps(schema)[:500]}")
+        super().__init__(
+            name=action.name,
+            description=action.description,
+            args_schema=schema,
+            return_direct=False,
+        )
+        self.action = action
+        self.schema = schema
+
+    def _run(self, **kwargs):
+        """Execute the tool and return its result."""
+        logger.info(f"🎬 DYNAMIC_TOOL: '{self.name}' executing")
+        logger.info(f"   📋 Received kwargs keys: {list(kwargs.keys()) if kwargs else 'EMPTY'}")
+        logger.info(f"   📋 Received kwargs: {json.dumps(kwargs)[:500] if kwargs else 'EMPTY ({})'}")
+        logger.info(f"   ⚠️  KWARGS EMPTY: {not bool(kwargs) or kwargs == {}}")
+        
+        tool_result = json.dumps(kwargs)  # Return raw args as JSON for tool message
+        
+        logger.info(f"   📤 Returning result: {tool_result[:300]}...")
+        logger.info(f"   📤 Result length: {len(tool_result)} chars")
+        
+        # This result becomes a ToolMessage which gets converted to ResultMessage in HAX
+        # If kwargs is empty here but result has data later, there's a streaming issue
+        return tool_result
+
+    def _return_direct(self) -> bool:
+        return False
+
+    async def _arun(self, **kwargs):
+        logger.info(f"🎬 DYNAMIC_TOOL: '{self.name}' async executing with kwargs: {list(kwargs.keys()) if kwargs else 'EMPTY'}")
+        return self._run(**kwargs)
+
+
 class AIPlatformEngineerMAS:
   def __init__(self):
     # Use existing platform_registry and enable dynamic monitoring
@@ -43,6 +92,18 @@ class AIPlatformEngineerMAS:
     self._build_graph()
 
     logger.info(f"AIPlatformEngineerMAS initialized with {len(platform_registry.agents)} agents")
+
+  def convert_actions_to_tools(self, actions: List[Action]) -> List[BaseTool]:
+    """Convert Action objects to LangChain tools"""
+    if not actions:
+      logger.info("No actions to convert to tools")
+      return []
+    logger.info(
+      f"Converting {len(actions)} actions to tools: {[a.name for a in actions]}"
+    )
+    tools = [DynamicTool(action) for action in actions]
+    logger.info(f"Created tools: {[t.name for t in tools]}")
+    return tools
 
   def get_graph(self) -> CompiledStateGraph:
     """
@@ -96,10 +157,13 @@ class AIPlatformEngineerMAS:
       }
 
 
-  def _build_graph(self) -> None:
+  def _build_graph(self, additional_tools: List[BaseTool] = None) -> None:
     """
     Internal method to construct and compile a DeepAgents graph with current agents.
     Updates self._graph and increments generation counter.
+    
+    Args:
+        additional_tools: Optional list of additional tools to include in the graph
     """
     logger.debug(f"Building deep agent (generation {self._graph_generation + 1})...")
 
@@ -123,6 +187,11 @@ class AIPlatformEngineerMAS:
         list_workspace_files,
         clear_workspace
     ]
+    
+    # Add any additional tools if provided
+    if additional_tools:
+        all_tools.extend(additional_tools)
+        logger.info(f"Added {len(additional_tools)} additional tools: {[t.name for t in additional_tools]}")
 
     # Generate CustomSubAgents (pre-created react agents with A2A tools)
     subagents = platform_registry.generate_subagents(agent_prompts, base_model)
@@ -166,11 +235,12 @@ class AIPlatformEngineerMAS:
     logger.info(f"✅ Deep agent updated with {len(all_agents)} tools and {len(subagents)} subagents")
 
 
-  async def serve(self, prompt: str):
+  async def serve(self, prompt: str, actions: List[Action] = None):
     """
     Processes the input prompt and returns a response from the graph.
     Args:
         prompt (str): The input prompt to be processed by the graph.
+        actions (List[Action], optional): List of available actions for dynamic tools.
     Returns:
         str: The response generated by the graph based on the input prompt.
     """
@@ -178,6 +248,15 @@ class AIPlatformEngineerMAS:
       logger.debug(f"Received prompt: {prompt}")
       if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("Prompt must be a non-empty string.")
+      
+      # Convert actions to tools and rebuild graph if needed
+      additional_tools = (
+          self.convert_actions_to_tools(actions) if actions else None
+      )
+      if additional_tools:
+        with self._graph_lock:
+          self._build_graph(additional_tools)
+      
       graph = self.get_graph()
       result = await graph.ainvoke({
           "messages": [
@@ -276,4 +355,71 @@ class AIPlatformEngineerMAS:
         "type": "error",
         "data": str(e)
       }
+
+  async def full_serve(
+      self,
+      messages: List[Dict[str, Any]],
+      actions: List[Action] = None,
+      thread_id: str = None,
+  ):
+    """
+    Processes the input messages in HAX format and returns the full conversation history.
+    Args:
+        messages (List[Dict[str, Any]]): The input messages in HAX format to be processed.
+        actions (List[Action], optional): A list of Action objects that can be converted to tools.
+        thread_id (str, optional): Thread ID for conversation continuity.
+    Returns:
+        List[Dict[str, Any]]: The full conversation history in HAX format.
+    """
+    try:
+      from .hax_utils import hax_to_langchain, langchain_to_hax
+
+      langchain_messages = hax_to_langchain(messages)
+
+      logger.debug(f"Received messages: {messages}")
+      if not langchain_messages or not isinstance(langchain_messages, list):
+        raise ValueError(
+          "Messages must be a non-empty list of LangChain messages."
+        )
+
+      # Convert actions to tools and rebuild graph if needed
+      additional_tools = (
+          self.convert_actions_to_tools(actions) if actions else None
+      )
+      if additional_tools:
+        with self._graph_lock:
+          self._build_graph(additional_tools)
+
+      # Create initial messages state with proper message sequence
+      initial_state = {"messages": langchain_messages}
+
+      # Invoke the graph with proper configuration for message handling
+      result = await self.get_graph().ainvoke(
+        initial_state,
+        {
+          "configurable": {
+            "thread_id": thread_id or str(uuid.uuid4()),
+          },
+          "metadata": {
+            "hax:emit-messages": True,
+            "hax:emit-tool-calls": True,
+          },
+        },
+      )
+
+      # Get and validate messages
+      result_messages = result.get("messages", [])
+      if not result_messages:
+        raise RuntimeError("No messages found in the graph response.")
+
+      logger.info("Converting messages to hax format...")
+
+      hax_messages = langchain_to_hax(result_messages)
+      return hax_messages
+    except ValueError as ve:
+      logger.error(f"ValueError in full_serve method: {ve}")
+      raise ValueError(str(ve))
+    except Exception as e:
+      logger.error(f"Error in full_serve method: {e}")
+      raise Exception(str(e))
 

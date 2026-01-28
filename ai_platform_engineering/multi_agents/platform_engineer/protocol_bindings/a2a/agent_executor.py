@@ -38,6 +38,7 @@ from ai_platform_engineering.multi_agents.platform_engineer.protocol_bindings.a2
     AIPlatformEngineerA2ABinding
 )
 from ai_platform_engineering.multi_agents.platform_engineer import platform_registry
+from ai_platform_engineering.multi_agents.platform_engineer.hax_utils import a2a_parts_to_hax_messages
 from ai_platform_engineering.multi_agents.platform_engineer.response_format import PlatformEngineerResponse
 from cnoe_agent_utils.tracing import extract_trace_id_from_context
 import json
@@ -873,6 +874,231 @@ class AIPlatformEngineerA2AExecutor(AgentExecutor):
         else:
             logger.info(f"🔍 Platform Engineer Executor: Using trace_id from context: {trace_id}")
 
+        # Check for HAX metadata (metadata.hax.clientCapabilities.actions)
+        hax_metadata = None
+        hax_messages = None
+        hax_actions = None
+        
+        if hasattr(context.message, 'metadata') and context.message.metadata:
+            if isinstance(context.message.metadata, dict) and 'hax' in context.message.metadata:
+                hax_metadata = context.message.metadata['hax']
+                logger.info("🎯 Found HAX metadata in A2A message")
+                
+                # Extract client capabilities from metadata.hax.clientCapabilities.actions
+                client_capabilities = hax_metadata.get('clientCapabilities', {})
+                hax_actions = client_capabilities.get('actions', [])
+                
+                # Extract conversation history from A2A message parts
+                # Parts contain the full conversation:
+                # - text parts with metadata.role → TextMessage (system, user, assistant)
+                # - data parts with mimeType "application/json+hax" → ActionExecutionMessage
+                # - data parts with mimeType "application/json+hax-result" → ResultMessage
+                a2a_parts = []
+                if hasattr(context.message, 'parts') and context.message.parts:
+                    for part in context.message.parts:
+                        # Convert Part objects to dict format
+                        if hasattr(part, 'root'):
+                            part_obj = part.root
+                            if hasattr(part_obj, 'text'):
+                                # TextPart
+                                part_dict = {
+                                    "kind": "text",
+                                    "text": part_obj.text,
+                                    "metadata": getattr(part_obj, 'metadata', {}) or {}
+                                }
+                            elif hasattr(part_obj, 'data'):
+                                # DataPart
+                                part_dict = {
+                                    "kind": "data",
+                                    "data": part_obj.data,
+                                    "metadata": getattr(part_obj, 'metadata', {}) or {}
+                                }
+                            else:
+                                continue
+                            a2a_parts.append(part_dict)
+                        elif isinstance(part, dict):
+                            a2a_parts.append(part)
+                
+                logger.info(f"📦 Extracted {len(a2a_parts)} A2A parts from message")
+                
+                # Convert A2A parts to HAX message format
+                hax_messages = a2a_parts_to_hax_messages(a2a_parts)
+                thread_id = trace_id  # Use trace_id as thread_id
+                
+                logger.info(f"📨 HAX messages: {len(hax_messages)} messages (from A2A parts)")
+                logger.info(f"🔧 Client capabilities - Available actions: {len(hax_actions)} actions")
+                if hax_actions:
+                    action_names = [action.get('name') for action in hax_actions]
+                    logger.info(f"🎯 Available action names: {action_names}")
+                
+                # Use HAX streaming if HAX metadata is present
+                if hax_metadata:
+                    logger.info("🌊 Using HAX streaming mode")
+                    
+                    # Stream the HAX response
+                    async for event in self.agent.stream_hax(hax_messages, hax_actions, thread_id, trace_id):
+                        if event.get('type') == 'hax_message':
+                            # Convert HAX message to A2A message
+                            hax_msg = event['message']
+                            logger.info(f"📥 Received HAX message event: type={hax_msg.get('type')}, role={hax_msg.get('role')}")
+                            
+                            # Create A2A Message
+                            # This follows the expected A2A protocol format for HAX messages
+                            # Use 'or' to handle None values explicitly set in the dict
+                            message_id = hax_msg.get("id") or str(uuid.uuid4())
+                            # Map HAX/LangChain role to A2A role: "assistant" -> "agent"
+                            hax_role = hax_msg.get("role") or "assistant"
+                            role = "agent" if hax_role == "assistant" else hax_role
+                            
+                            # Create parts based on message type
+                            parts = []
+                            
+                            if hax_msg.get("type") == "TextMessage":
+                                content = hax_msg.get("content", "")
+                                content_preview = content[:200] if content else "empty"
+                                logger.info(f"📝 EXECUTOR_HAX: TextMessage -> TextPart ({len(content)} chars): {content_preview}...")
+                                if content:
+                                    parts.append(Part(root=TextPart(text=content)))
+                            
+                            elif hax_msg.get("type") == "ActionExecutionMessage":
+                                # Convert action execution to data part
+                                # This allows HAX to execute frontend actions
+                                action_name = hax_msg.get('name', 'unknown')
+                                action_params = hax_msg.get('arguments', {})
+                                
+                                logger.info(f"🎬 EXECUTOR_HAX: ActionExecutionMessage -> DataPart")
+                                logger.info(f"   📋 actionName: {action_name}")
+                                logger.info(f"   📋 arguments keys: {list(action_params.keys()) if action_params else 'EMPTY'}")
+                                logger.info(f"   📋 arguments: {json.dumps(action_params)[:300] if action_params else 'EMPTY ({})'}")
+                                logger.info(f"   ⚠️  ARGUMENTS EMPTY: {not bool(action_params) or action_params == {}}")
+                                
+                                # Create DataPart with HAX metadata
+                                # Format: { kind: "data", metadata: { mimeType: "application/json+hax" }, data: {...} }
+                                # Note: Part is a RootModel wrapper, so metadata goes on DataPart
+                                data_part = DataPart(
+                                    data={
+                                        "actionName": action_name,
+                                        "parameters": action_params
+                                    },
+                                    metadata={
+                                        "mimeType": "application/json+hax"
+                                    }
+                                )
+                                parts.append(Part(root=data_part))
+                                logger.info(f"   ✅ Created DataPart with mimeType=application/json+hax")
+                            
+                            elif hax_msg.get("type") == "ResultMessage":
+                                # Tool results are returned as text
+                                result = hax_msg.get("result", "")
+                                result_preview = result[:300] if result else "empty"
+                                logger.info(f"🔧 EXECUTOR_HAX: ResultMessage -> TextPart ({len(result)} chars)")
+                                logger.info(f"   📋 actionName: {hax_msg.get('actionName')}")
+                                logger.info(f"   📋 result preview: {result_preview}...")
+                                if result:
+                                    parts.append(Part(root=TextPart(text=result)))
+                            
+                            # Skip empty messages
+                            if not parts:
+                                logger.info(f"⚠️ EXECUTOR_HAX: Skipping empty message: type={hax_msg.get('type')}")
+                                continue
+                            
+                            # Action information is in the data part itself (with mimeType: application/json+hax)
+                            # Only track message relationships if needed
+                            parent_msg_id = hax_msg.get("parentMessageId")
+                            
+                            # Build minimal metadata only if there's a parent relationship
+                            metadata = None
+                            if parent_msg_id:
+                                metadata = {
+                                    "hax": {
+                                        "parentMessageId": parent_msg_id
+                                    }
+                                }
+                                logger.debug(f"   📋 Adding parent relationship: parentMessageId={parent_msg_id}")
+                            
+                            # Create A2A Message
+                            a2a_message = A2AMessage(
+                                messageId=message_id,
+                                role=role,
+                                parts=parts,
+                                kind="message",
+                                contextId=task.context_id,
+                                metadata=metadata
+                            )
+                            
+                            # Log what we're sending
+                            logger.info(f"📤 EXECUTOR_HAX: Sending A2A status-update with message")
+                            logger.info(f"   📋 messageId: {message_id}")
+                            logger.info(f"   📋 role: {role}")
+                            logger.info(f"   📋 parts count: {len(parts)}")
+                            for pi, p in enumerate(parts):
+                                part_root = getattr(p, 'root', None)
+                                if hasattr(part_root, 'text'):
+                                    logger.info(f"      Part[{pi}]: TextPart ({len(part_root.text)} chars)")
+                                elif hasattr(part_root, 'data'):
+                                    data = part_root.data
+                                    logger.info(f"      Part[{pi}]: DataPart with keys: {list(data.keys()) if isinstance(data, dict) else 'N/A'}")
+                                    if isinstance(data, dict) and 'parameters' in data:
+                                        params = data.get('parameters', {})
+                                        logger.info(f"         📋 actionName: {data.get('actionName')}")
+                                        logger.info(f"         📋 parameters keys: {list(params.keys()) if params else 'EMPTY'}")
+                                        logger.info(f"         ⚠️  PARAMETERS EMPTY: {not bool(params) or params == {}}")
+                            
+                            # Send as message event
+                            await self._safe_enqueue_event(
+                                event_queue,
+                                TaskStatusUpdateEvent(
+                                    status=TaskStatus(
+                                        state=TaskState.working,
+                                        message=a2a_message,
+                                    ),
+                                    final=False,
+                                    context_id=task.context_id,
+                                    task_id=task.id,
+                                )
+                            )
+                            logger.info(f"   ✅ A2A message sent")
+                        
+                        elif event.get('is_task_complete'):
+                            # Complete the task
+                            logger.info("📥 Received task completion event")
+                            await self._safe_enqueue_event(
+                                event_queue,
+                                TaskStatusUpdateEvent(
+                                    status=TaskStatus(
+                                        state=TaskState.completed,
+                                        message=new_agent_text_message(
+                                            "Task completed",
+                                            task.context_id,
+                                            task.id,
+                                        ),
+                                    ),
+                                    final=True,
+                                    context_id=task.context_id,
+                                    task_id=task.id,
+                                )
+                            )
+                            return
+                    
+                    # If we reach here, complete the task
+                    await self._safe_enqueue_event(
+                        event_queue,
+                        TaskStatusUpdateEvent(
+                            status=TaskStatus(
+                                state=TaskState.completed,
+                                message=new_agent_text_message(
+                                    "HAX processing completed",
+                                    task.context_id,
+                                    task.id,
+                                ),
+                            ),
+                            final=True,
+                            context_id=task.context_id,
+                            task_id=task.id,
+                        )
+                    )
+                    return
+
         # ROUTING STRATEGY: Determine execution path based on routing mode
         # DEEP_AGENT_ENHANCED_ORCHESTRATION: Smart routing + orchestration hints (EXPERIMENTAL)
         # DEEP_AGENT_PARALLEL_ORCHESTRATION: All via Deep Agent with parallel orchestration hints
@@ -1130,7 +1356,7 @@ class AIPlatformEngineerA2AExecutor(AgentExecutor):
                                         logger.warning(f"⚠️ Part has neither 'text' nor 'data' key: {p}")
 
                         # Convert dict to proper Artifact object - preserve both TextPart and DataPart
-                        from a2a.types import Artifact, TextPart, DataPart, Part
+                        # Note: Artifact, TextPart, DataPart, Part are already imported at top of file
                         artifact_parts = []
                         for p in parts:
                             if isinstance(p, dict):
