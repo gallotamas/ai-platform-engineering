@@ -6,7 +6,7 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterable
-from typing import Any
+from typing import Any, Dict, List
 
 # A2A tracing is disabled via cnoe-agent-utils disable_a2a_tracing() in main.py
 from a2a.types import (
@@ -28,7 +28,7 @@ from ai_platform_engineering.utils.a2a_common.langmem_utils import (
     summarize_messages,
     preflight_context_check,
 )
-from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage, BaseMessage
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -1133,3 +1133,220 @@ class AIPlatformEngineerA2ABinding:
         'require_user_input': False,
         'content': content,
       }
+  
+  async def stream_hax(self, messages: List[Dict[str, Any]], actions: List, context_id: str, trace_id: str = None) -> AsyncIterable[dict[str, Any]]:
+      """
+      Stream with HAX format messages and actions.
+      
+      This method processes HAX messages (converted from A2A parts) and returns
+      A2A formatted events. The conversation history is received as A2A message
+      parts and converted to HAX format before being passed to this method.
+      
+      Input Format (A2A parts converted to HAX messages):
+          - text parts with metadata.role → TextMessage (system, user, assistant)
+          - data parts with mimeType "application/json+hax" → ActionExecutionMessage
+          - data parts with mimeType "application/json+hax-result" → ResultMessage
+      
+      Args:
+          messages: List of HAX messages (full conversation history from A2A parts)
+                    Types: TextMessage, ActionExecutionMessage, ResultMessage
+          actions: List of ActionInput objects from metadata.hax.clientCapabilities.actions
+                   Format: [{ name, description, jsonSchema (string), available? }]
+          context_id: Thread/context ID for the conversation
+          trace_id: Optional trace ID for observability
+      
+      Returns:
+          AsyncIterable of HAX events:
+          - { type: "hax_message", message: {...} } - HAX format messages
+          - { is_task_complete: True } - Task completion event
+      
+      Note: Actions are converted from ActionInput (HAX format) to Action objects
+            and used to create dynamic LangChain tools that can be called by the agent.
+            Action responses are returned as DataPart with mimeType: "application/json+hax".
+      """
+      from ai_platform_engineering.multi_agents.platform_engineer.models import Action
+      from ai_platform_engineering.multi_agents.platform_engineer.hax_utils import hax_to_langchain, langchain_to_hax
+      from ai_platform_engineering.multi_agents.platform_engineer.deep_agent import AIPlatformEngineerMAS
+      
+      logger.info(f"🌊 STREAM_HAX: Starting with {len(messages)} messages, {len(actions) if actions else 0} actions")
+      
+      # Manually set up tracing without using the decorator
+      # Tracing is handled at the executor level, we just pass trace_id through
+      trace_manager = self.tracing
+      if trace_id:
+          trace_manager.set_trace_id(trace_id)
+      
+      try:
+          # Convert ActionInput[] to Action objects
+          # ActionInput format: { name, description, jsonSchema (string), available? }
+          action_objects = []
+          if actions:
+              logger.info(f"📋 STREAM_HAX: Converting {len(actions)} ActionInput objects")
+              for action in actions:
+                  if isinstance(action, dict):
+                      action_name = action.get('name')
+                      logger.info(f"   🔧 Action: {action_name}")
+                      logger.debug(f"      - description: {action.get('description')[:100] if action.get('description') else 'None'}...")
+                      logger.debug(f"      - jsonSchema length: {len(action.get('jsonSchema', ''))} chars")
+                      
+                      action_objects.append(Action(
+                          name=action_name,
+                          description=action.get('description'),
+                          jsonSchema=action.get('jsonSchema'),
+                          available=action.get('available', 'enabled')
+                      ))
+                  else:
+                      action_objects.append(action)
+              
+              logger.info(f"✅ STREAM_HAX: Converted actions: {[a.name for a in action_objects]}")
+          
+          # Convert HAX messages to LangChain format
+          logger.info(f"🔄 STREAM_HAX: Converting {len(messages)} HAX messages to LangChain format")
+          langchain_messages = hax_to_langchain(messages)
+          logger.info(f"✅ STREAM_HAX: Got {len(langchain_messages)} LangChain messages")
+          
+          # Initialize graph with dynamic tools if needed
+          if not hasattr(self, 'mas_graph'):
+              self.mas_graph = AIPlatformEngineerMAS()
+          
+          # Convert actions to tools and rebuild graph if needed
+          additional_tools = (
+              self.mas_graph.convert_actions_to_tools(action_objects) if action_objects else None
+          )
+          if additional_tools:
+              logger.info(f"🔧 STREAM_HAX: Rebuilding graph with {len(additional_tools)} additional tools")
+              self.mas_graph.graph = self.mas_graph._build_graph(additional_tools)
+          
+          # Create configuration with metadata
+          config = self.tracing.create_config(context_id)
+          if 'metadata' not in config:
+              config['metadata'] = {}
+          config['metadata']['trace_id'] = trace_id
+          config['metadata']['hax:emit-messages'] = True
+          config['metadata']['hax:emit-tool-calls'] = True
+          
+          # Stream responses from the graph
+          accumulated_messages = []
+          message_count = 0
+          
+          inputs = {'messages': langchain_messages}
+          
+          logger.info(f"🌊 STREAM_HAX: Starting graph stream...")
+          
+          # Use astream with multiple stream modes
+          async for item_type, item in self.mas_graph.get_graph().astream(inputs, config, stream_mode=['messages', 'custom']):
+              # Handle custom events
+              if item_type == 'custom' and isinstance(item, dict):
+                  logger.debug(f"📦 STREAM_HAX: Custom event type: {item.get('type')}")
+                  # Forward custom events as HAX messages
+                  if item.get("type") == "artifact-update":
+                      result = item.get('result', {})
+                      artifact = result.get('artifact')
+                      artifact_metadata = artifact.get('metadata', {}) if artifact else {}
+                      if artifact and artifact_metadata.get('mimeType') == 'application/json+hax':
+                          logger.info(f"📦 STREAM_HAX: Forwarding HAX artifact-update")
+                          yield item
+                          continue
+              
+              # Process message stream
+              if item_type != 'messages':
+                  continue
+              
+              message = item[0] if item else None
+              if not message:
+                  continue
+              
+              message_count += 1
+              msg_type = type(message).__name__
+              is_chunk = isinstance(message, AIMessageChunk)
+              
+              # Log detailed info about each message
+              if hasattr(message, 'tool_calls') and message.tool_calls:
+                  tool_calls = message.tool_calls
+                  logger.info(f"📥 STREAM_HAX: Message[{message_count}] {msg_type} (is_chunk={is_chunk}) with {len(tool_calls)} tool_calls")
+                  for tc in tool_calls:
+                      tc_name = tc.get('name', 'no-name')
+                      tc_args = tc.get('args', {})
+                      logger.info(f"   📋 tool_call: {tc_name}, args_keys={list(tc_args.keys()) if tc_args else 'EMPTY'}, args_empty={not bool(tc_args)}")
+                      if tc_args:
+                          logger.info(f"   📋 args preview: {json.dumps(tc_args)[:300]}...")
+                  
+                  # SKIP AIMessageChunks with tool_calls - they have incomplete args during streaming
+                  # The ToolMessage will contain the complete data (DynamicTool returns the args as JSON)
+                  if is_chunk:
+                      logger.info(f"   ⏭️ STREAM_HAX: Skipping AIMessageChunk with incomplete tool_calls - waiting for ToolMessage")
+                      continue
+                      
+              elif isinstance(message, ToolMessage):
+                  content_preview = str(message.content)[:200] if message.content else "empty"
+                  logger.info(f"📥 STREAM_HAX: Message[{message_count}] ToolMessage name={message.name}, content_len={len(message.content) if message.content else 0}")
+                  logger.info(f"   📋 content preview: {content_preview}...")
+              else:
+                  content_preview = str(message.content)[:100] if hasattr(message, 'content') and message.content else "empty"
+                  logger.debug(f"📥 STREAM_HAX: Message[{message_count}] {msg_type} (is_chunk={is_chunk}): {content_preview}...")
+              
+              # Accumulate messages for final conversion
+              # Now we skip AIMessageChunks with incomplete tool_calls - ToolMessage has the complete data
+              accumulated_messages.append(message)
+          
+          logger.info(f"📊 STREAM_HAX: Stream complete. Accumulated {len(accumulated_messages)} messages")
+          
+          # Log accumulated message types for debugging
+          chunk_count = sum(1 for m in accumulated_messages if isinstance(m, AIMessageChunk))
+          ai_msg_count = sum(1 for m in accumulated_messages if isinstance(m, AIMessage) and not isinstance(m, AIMessageChunk))
+          tool_msg_count = sum(1 for m in accumulated_messages if isinstance(m, ToolMessage))
+          logger.info(f"   📊 Breakdown: {chunk_count} AIMessageChunks, {ai_msg_count} AIMessages, {tool_msg_count} ToolMessages")
+          
+          # Convert all accumulated messages to HAX format
+          logger.info(f"🔄 STREAM_HAX: Converting {len(accumulated_messages)} messages to HAX format")
+          hax_messages = langchain_to_hax(accumulated_messages)
+          logger.info(f"✅ STREAM_HAX: Got {len(hax_messages)} HAX messages")
+          
+          # Log HAX message summary
+          action_msgs = [m for m in hax_messages if m.get('type') == 'ActionExecutionMessage']
+          result_msgs = [m for m in hax_messages if m.get('type') == 'ResultMessage']
+          logger.info(f"   📊 HAX Breakdown: {len(action_msgs)} ActionExecutionMessages, {len(result_msgs)} ResultMessages")
+          
+          for am in action_msgs:
+              args = am.get('arguments', {})
+              logger.info(f"   🎬 ActionExecutionMessage: name={am.get('name')}, args_empty={not bool(args) or args == {}}")
+          for rm in result_msgs:
+              result_len = len(rm.get('result', ''))
+              logger.info(f"   🔧 ResultMessage: actionName={rm.get('actionName')}, result_len={result_len}")
+          
+          # Yield HAX messages as events
+          for i, hax_msg in enumerate(hax_messages):
+              msg_type = hax_msg.get('type')
+              if msg_type == 'ActionExecutionMessage':
+                  args = hax_msg.get('arguments', {})
+                  logger.info(f"📤 STREAM_HAX: Yielding [{i}] {msg_type}: name={hax_msg.get('name')}, args_empty={not bool(args)}")
+              elif msg_type == 'ResultMessage':
+                  logger.info(f"📤 STREAM_HAX: Yielding [{i}] {msg_type}: actionName={hax_msg.get('actionName')}")
+              else:
+                  logger.debug(f"📤 STREAM_HAX: Yielding [{i}] {msg_type}")
+              
+              yield {
+                  "type": "hax_message",
+                  "message": hax_msg
+              }
+          
+          # Final completion event
+          logger.info("✅ STREAM_HAX: Yielding task completion event")
+          yield {
+              "is_task_complete": True,
+              "require_user_input": False,
+              "content": ""
+          }
+          
+      except Exception as e:
+          logger.error(f"❌ STREAM_HAX: Error: {e}")
+          import traceback
+          logger.error(traceback.format_exc())
+          yield {
+              "is_task_complete": True,
+              "require_user_input": False,
+              "error": str(e)
+          }
+      finally:
+          # Tracing cleanup is handled by the executor
+          pass
